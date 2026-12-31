@@ -281,6 +281,7 @@ const WEEKDAYS_SHORT = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
 const MONTHS_GEN = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
 const ROW_FIELDS = ['name','plan','fact','reason','weightFact','weightNorm','marking','signature'];
 const STORAGE_KEY = 'plan-povara-v1';
+const API_URL = 'https://functions.yandexcloud.net/d4eoi5btp90ks0id43cd';
 
 /* ---------- helpers ---------- */
 const $ = (sel, root) => (root || document).querySelector(sel);
@@ -331,18 +332,80 @@ function storageAvailable() {
   try { const k = '__plan_povara_test__'; localStorage.setItem(k, '1'); localStorage.removeItem(k); return true; } catch (e) { return false; }
 }
 const storageOk = storageAvailable();
+function normalizeStore(raw) {
+  if (!raw || typeof raw !== 'object') return { cooks: [], weeks: {} };
+  const cooks = Array.isArray(raw.cooks) ? raw.cooks.filter(x => typeof x === 'string' && x.trim()) : [];
+  const weeks = (raw.weeks && typeof raw.weeks === 'object' && !Array.isArray(raw.weeks)) ? raw.weeks : {};
+  return { cooks, weeks };
+}
 function loadStore() {
   let parsed = null;
   try { const raw = localStorage.getItem(STORAGE_KEY); if (raw) parsed = JSON.parse(raw); } catch (e) { parsed = null; }
-  if (!parsed || typeof parsed !== 'object') parsed = {};
-  let cooks = Array.isArray(parsed.cooks) ? parsed.cooks.filter(x => typeof x === 'string' && x.trim()) : [];
+  const s = normalizeStore(parsed);
+  if (!s.cooks.length) s.cooks = DEFAULT_COOKS.slice();
+  return s;
+}
+function mergeStores(a, b) {
+  a = normalizeStore(a); b = normalizeStore(b);
+  let cooks = [];
+  a.cooks.concat(b.cooks).forEach(c => { if (cooks.indexOf(c) < 0) cooks.push(c); });
   if (!cooks.length) cooks = DEFAULT_COOKS.slice();
-  const weeks = (parsed.weeks && typeof parsed.weeks === 'object' && !Array.isArray(parsed.weeks)) ? parsed.weeks : {};
+  const weeks = {};
+  const ids = {};
+  Object.keys(a.weeks).forEach(id => { ids[id] = 1; });
+  Object.keys(b.weeks).forEach(id => { ids[id] = 1; });
+  Object.keys(ids).forEach(id => {
+    const x = a.weeks[id], y = b.weeks[id];
+    if (!x) { weeks[id] = y; return; }
+    if (!y) { weeks[id] = x; return; }
+    const tx = Date.parse(x.savedAt || 0) || 0;
+    const ty = Date.parse(y.savedAt || 0) || 0;
+    weeks[id] = (ty >= tx) ? y : x;
+  });
   return { cooks, weeks };
 }
 let store = loadStore();
-function persistStore() {
+function persistLocal() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(store)); return true; } catch (e) { return false; }
+}
+function persistStore() { return persistLocal(); }
+let syncState = 'idle';
+async function apiCall(payload) {
+  const res = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  if (!data || !data.ok) throw new Error((data && data.error) || 'Ошибка сервера');
+  return data;
+}
+async function pushShared() {
+  try {
+    const data = await apiCall({ action: 'save', store });
+    const merged = normalizeStore(data.store);
+    if (JSON.stringify(merged) !== JSON.stringify(store)) { store = merged; persistLocal(); }
+    syncState = 'ok';
+    return true;
+  } catch (e) { syncState = 'error'; return false; }
+}
+let lastPull = 0;
+async function pullShared() {
+  lastPull = Date.now();
+  try {
+    const data = await apiCall({ action: 'get' });
+    const remote = normalizeStore(data.store);
+    const merged = mergeStores(store, remote);
+    const changed = JSON.stringify(merged) !== JSON.stringify(store);
+    const needPush = JSON.stringify(merged) !== JSON.stringify(remote);
+    store = merged;
+    persistLocal();
+    syncState = 'ok';
+    if (needPush) await pushShared();
+    return changed;
+  } catch (e) { syncState = 'error'; return false; }
+}
+function refreshSharedAndRender() {
+  pullShared().then(changed => {
+    if (changed && (state.screen === 'home' || state.screen === 'archive')) render();
+  });
 }
 
 /* ---------- state ---------- */
@@ -555,7 +618,8 @@ function renderHome() {
           '<span><span class="home-btn-title">Архив сохранённых</span><span class="home-btn-sub">' + esc(archiveSub) + '</span></span>' +
         '</button>' +
       '</div>' +
-      '<p class="home-note">Подсказки по дням, нормы и вес порции собраны из таблицы П3 за 94 недели. Дополнительные работы доступны в каждом дне.</p>' +
+      '<p class="home-note">Подсказки по дням, нормы и вес порции собраны из таблицы П3 за 94 недели. Дополнительные работы доступны в каждом дне. Сохранения общие: они видны и доступны для редактирования с любого устройства.</p>' +
+      (syncState === 'error' ? '<div class="storage-warn">Нет связи с общим хранилищем — изменения сохраняются только на этом устройстве.</div>' : '') +
       warn +
     '</main>' +
   '</div>';
@@ -870,6 +934,7 @@ function goHome() {
     state.screen = 'home'; state.week = null; state.savedJson = null; state.dayIndex = null;
     stickerQuery = ''; lastActiveTableId = null;
     render(); scrollTop();
+    refreshSharedAndRender();
   });
 }
 function goArchive() {
@@ -877,6 +942,7 @@ function goArchive() {
     state.screen = 'archive'; state.week = null; state.savedJson = null; state.dayIndex = null;
     stickerQuery = ''; lastActiveTableId = null;
     render(); scrollTop();
+    refreshSharedAndRender();
   });
 }
 function backToWeek() {
@@ -926,16 +992,25 @@ async function handleWeekStartChange(raw) {
 }
 
 /* ---------- save & print ---------- */
-function saveCurrentWeek() {
+async function saveCurrentWeek() {
   if (!state.week) return;
   if (!hasWeekContent(state.week)) { toast('Пока нечего сохранять: добавьте хотя бы одну позицию в таблицу'); return; }
   const rec = { id: state.week.id, days: deepClone(state.week.days), savedAt: new Date().toISOString() };
   store.weeks[state.week.id] = rec;
-  const ok = persistStore();
+  const ok = persistLocal();
   state.savedJson = serializeWeek(state.week);
   updateDirtyUI();
-  if (ok) toast('Неделя ' + fmtRange(state.week.id) + ' сохранена');
-  else toast('Не удалось записать в хранилище браузера: изменения останутся только до закрытия вкладки', 'error');
+  const weekId = state.week.id;
+  toast('Сохраняю…');
+  const synced = await pushShared();
+  if (synced) {
+    toast('Неделя ' + fmtRange(weekId) + ' сохранена — видна на всех устройствах');
+  } else if (ok) {
+    toast('Сохранено только на этом устройстве: нет связи с общим хранилищем', 'error');
+  } else {
+    toast('Не удалось сохранить: хранилище браузера недоступно', 'error');
+  }
+  if (state.screen === 'home' || state.screen === 'archive') render();
 }
 function printWeekAction(asPdf) {
   if (!state.week) return;
@@ -1028,8 +1103,9 @@ async function addCookFlow(tableId) {
   if (!name) { toast('Введите имя повара'); renderTables(); return; }
   if (!store.cooks.includes(name)) {
     store.cooks.push(name);
-    const ok = persistStore();
+    const ok = persistLocal();
     if (!ok) toast('Список поваров не записан в хранилище браузера', 'error');
+    pushShared();
   }
   const t = ensureTable(state.dayIndex, tableId);
   t.cook = name;
@@ -1346,7 +1422,13 @@ function init() {
   window.addEventListener('beforeunload', e => {
     if (isDirty()) { e.preventDefault(); e.returnValue = ''; }
   });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && (state.screen === 'home' || state.screen === 'archive')) refreshSharedAndRender();
+  });
   render();
+  pullShared().then(changed => {
+    if (changed && (state.screen === 'home' || state.screen === 'archive')) render();
+  });
 }
 init();
 
